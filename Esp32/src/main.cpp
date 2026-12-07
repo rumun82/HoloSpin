@@ -1,5 +1,7 @@
 #include <FastLED.h>
 #include <ESP32Servo.h>
+#include <SPI.h>
+#include <SD.h>
 
 #define LedStrip0Pin 4
 #define LedStrip1Pin 5
@@ -8,6 +10,14 @@
 #define LedAmount 72
 #define ImageColums 64
 #define EscPin 15
+
+// SD card (SPI) - change the pins to match your wiring
+#define SdCsPin 10
+#define SdMosiPin 11
+#define SdSckPin 12
+#define SdMisoPin 13
+#define SdFileName "/anim.bin"  // frames from polar_video.py (AA 55 + data, back to back)
+#define SdFrameMs 100           // time per frame, 100 = 10 fps
 
 const int minDutyCycle = (1000*16384) / 20000;
 // 1000 is ur minimum pulse time of 1000 microseconds
@@ -79,6 +89,63 @@ void LedTask(void *param){
   }
 };
 
+// ---- SD playback: loops SdFileName, stops if an image arrives over serial ----
+SPIClass SdSpi(FSPI);
+uint8_t SdBuf[2][ImageColums][LedAmount][3];
+
+void SdTask(void *param){
+  const size_t DataBytes = (size_t)ImageColums * LedAmount * 3;
+
+  SdSpi.begin(SdSckPin, SdMisoPin, SdMosiPin, SdCsPin);
+  if (!SD.begin(SdCsPin, SdSpi, 20000000)){
+    Serial.println("SD: no card");
+    vTaskDelete(NULL);
+  }
+  File F = SD.open(SdFileName, FILE_READ);
+  if (!F || F.size() < DataBytes + 2){
+    Serial.println("SD: missing " SdFileName);
+    vTaskDelete(NULL);
+  }
+  Serial.printf("SD: playing %u frames\n", (unsigned)(F.size() / (DataBytes + 2)));
+
+  uint8_t Cur = 0;
+  uint8_t Fails = 0;
+  uint8_t (*Last)[LedAmount][3] = nullptr;
+  uint32_t Next = millis();
+
+  while(true){
+    // someone else (serial upload) replaced the image -> leave it alone
+    if (Last != nullptr && ShowImg != Last){
+      Serial.println("SD: serial took over");
+      break;
+    }
+
+    uint8_t Hdr[2];
+    if (F.read(Hdr, 2) != 2 || Hdr[0] != 0xAA || Hdr[1] != 0x55 ||
+        F.read((uint8_t *)SdBuf[Cur], DataBytes) != DataBytes){
+      // end of file or bad frame: start again from the first frame
+      if (++Fails > 3){
+        Serial.println("SD: bad file");
+        break;
+      }
+      F.seek(0);
+      continue;
+    }
+    Fails = 0;
+
+    while ((int32_t)(millis() - Next) < 0) vTaskDelay(1);
+    Next += SdFrameMs;
+    if ((int32_t)(millis() - Next) > 1000) Next = millis();  // fell far behind, resync
+
+    ShowImg = SdBuf[Cur];
+    Last = SdBuf[Cur];
+    Cur ^= 1;
+  }
+
+  F.close();
+  vTaskDelete(NULL);
+}
+
 void setup(){
   Serial.begin(115200);
 
@@ -98,6 +165,8 @@ void setup(){
   ledcChangeFrequency(EscPin, 50, 14);
   Serial.println("ESCReady");
   ledcWrite(EscPin, minDutyCycle);
+
+  xTaskCreatePinnedToCore(SdTask, "SD Task", 6144, nullptr, 1, nullptr, 1);
 
   /*ESC.setPeriodHertz(50);
   ESC.attach(EscPin, 1000, 2000);
